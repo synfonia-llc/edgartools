@@ -1458,6 +1458,16 @@ async def download_json_async(client: AsyncClient, data_url: str) -> dict:
     return json.loads(content)
 
 
+@wrap_transport_errors
+@retry(
+    on=should_retry,
+    attempts=BULK_RETRY_ATTEMPTS,
+    timeout=BULK_RETRY_TIMEOUT,
+    wait_initial=RETRY_WAIT_INITIAL,
+    wait_max=BULK_WAIT_MAX,
+    wait_jitter=0.5,
+    wait_exp_base=2,
+)
 def download_text_between_tags(url: str, tag: str):
     """
     Download the content of a URL and extract the text between the tags

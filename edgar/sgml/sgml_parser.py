@@ -38,7 +38,7 @@ _DOC_META_TAGS = (
 # edgartools-07lk.10): SECIdentityError joins IdentityNotSetError under
 # IdentityError (same root cause, noticed at different layers), and a filing
 # that does not exist is a NotFoundError like any other missing thing.
-from edgar.exceptions import FilingNotFoundError, SECIdentityError, TransportError
+from edgar.exceptions import FilingNotFoundError, SECIdentityError, TransportError, ValidationError
 
 
 class SECHTMLResponseError(TransportError):
@@ -251,7 +251,7 @@ class SGMLParser:
     def detect_format(content: str) -> SGMLFormatType:
         """Detect SGML format based on root element"""
         # First check for valid SGML structure before checking for HTML content
-        content_stripped = content.lstrip()
+        content_stripped = content.lstrip().removeprefix('\ufeff').lstrip()
 
         # Check for valid SGML formats first
         if content_stripped.startswith('<SUBMISSION>'):
@@ -489,6 +489,15 @@ class SubmissionFormatParser:
         if first_doc >= 0:
             self.data['documents'] = _extract_all_documents(content, first_doc)
 
+        last_doc_end = (
+            self.data['documents'][-1]['_content_end'] + 11
+            if self.data['documents']
+            else 0
+        )
+        _validate_submission_closure(
+            content, first_doc, last_doc_end, len(self.data['documents'])
+        )
+
         return self.data
 
 
@@ -530,7 +539,78 @@ class SecDocumentFormatParser:
         if first_doc >= 0:
             self.data['documents'] = _extract_all_documents(content, first_doc)
 
+        last_doc_end = (
+            self.data['documents'][-1]['_content_end'] + 11
+            if self.data['documents']
+            else 0
+        )
+        _validate_submission_closure(
+            content, first_doc, last_doc_end, len(self.data['documents'])
+        )
+
         return self.data
+
+
+def _validate_header_closure(preamble: str, total_len: int) -> int:
+    """Ensure any opened <SEC-HEADER> or <IMS-HEADER> in the preamble is closed."""
+    for hdr_open, hdr_close in (
+        ('<SEC-HEADER>', '</SEC-HEADER>'),
+        ('<IMS-HEADER>', '</IMS-HEADER>'),
+    ):
+        hdr_pos = preamble.find(hdr_open)
+        if hdr_pos >= 0:
+            close_pos = preamble.find(hdr_close, hdr_pos + len(hdr_open))
+            if close_pos < 0:
+                raise ValidationError(
+                    f"Truncated SGML content: {hdr_open} at offset {hdr_pos:,} has no "
+                    f"matching {hdr_close} ({total_len:,} bytes total). "
+                    "The submission was cut off mid-header — if it was downloaded, "
+                    "the transfer likely failed partway; re-download it or clear the cached copy."
+                )
+            return close_pos + len(hdr_close)
+    return 0
+
+
+def _validate_submission_closure(
+    content: str,
+    first_doc: int,
+    last_doc_end: int,
+    doc_count: int,
+) -> None:
+    """Verify that any opened SGML header or root submission wrapper tag is closed.
+
+    Submissions that open ``<SUBMISSION>``, ``<SEC-DOCUMENT>``, or ``<IMS-DOCUMENT>``
+    always close that root tag after the final ``</DOCUMENT>`` (or after the header
+    on zero-document submissions). Searching only at or after ``last_doc_end``
+    prevents a literal closing tag inside an exhibit's ``<TEXT>`` from masking a
+    truncation that occurred between later documents.
+    """
+    preamble = content[:first_doc] if first_doc >= 0 else content
+    hdr_end_after = _validate_header_closure(preamble, len(content))
+
+    preamble_stripped = preamble.lstrip().removeprefix('\ufeff').lstrip()
+    root_checks: list[tuple[str, str, int]] = []
+    if preamble_stripped.startswith('<SUBMISSION>'):
+        root_checks.append(('<SUBMISSION>', '</SUBMISSION>', preamble.find('<SUBMISSION>')))
+    elif '<SEC-DOCUMENT>' in preamble:
+        root_checks.append(('<SEC-DOCUMENT>', '</SEC-DOCUMENT>', preamble.find('<SEC-DOCUMENT>')))
+    elif '<IMS-DOCUMENT>' in preamble:
+        root_checks.append(('<IMS-DOCUMENT>', '</IMS-DOCUMENT>', preamble.find('<IMS-DOCUMENT>')))
+
+    for root_open, root_close, root_pos in root_checks:
+        tail_start = (
+            last_doc_end
+            if first_doc >= 0
+            else max(hdr_end_after, root_pos + len(root_open))
+        )
+        if content.find(root_close, tail_start) < 0:
+            raise ValidationError(
+                f"Truncated SGML content: {root_open} at offset {root_pos:,} has no "
+                f"matching {root_close} ({len(content):,} bytes total, "
+                f"{doc_count} complete document(s) before the cut). "
+                "The submission was cut off before its closing tag — if it was downloaded, "
+                "the transfer likely failed partway; re-download it or clear the cached copy."
+            )
 
 
 def _extract_all_documents(content: str, start_pos: int = 0) -> list:
@@ -593,7 +673,13 @@ def iter_documents(content: str) -> Iterator[SGMLDocument]:
     Yields:
         SGMLDocument objects containing the parsed content
     """
+    first_doc = content.find('<DOCUMENT>')
+    preamble = content[:first_doc] if first_doc >= 0 else content
+    _validate_header_closure(preamble, len(content))
+
     pos = 0
+    doc_count = 0
+    last_doc_end = 0
     while True:
         doc_start = content.find('<DOCUMENT>', pos)
         if doc_start < 0:
@@ -611,7 +697,11 @@ def iter_documents(content: str) -> Iterator[SGMLDocument]:
         inner_start = doc_start + 10
         metadata = _extract_doc_metadata(content, inner_start, doc_end)
         yield SGMLDocument.from_content_ref(metadata, content, inner_start, doc_end)
-        pos = doc_end + 11
+        doc_count += 1
+        last_doc_end = doc_end + 11
+        pos = last_doc_end
+
+    _validate_submission_closure(content, first_doc, last_doc_end, doc_count)
 
 
 def parse_document(document_str: str) -> SGMLDocument:

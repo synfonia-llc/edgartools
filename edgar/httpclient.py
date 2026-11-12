@@ -1,11 +1,19 @@
+import json
 import locale
 import os
 import re
+import uuid
 import warnings
+import zlib
 from contextlib import asynccontextmanager, contextmanager
-from typing import AsyncGenerator, Generator, Literal, Optional
+from email.utils import formatdate, parsedate_to_datetime
+from pathlib import Path
+from typing import Any, AsyncGenerator, Callable, Generator, Iterator, Literal, Optional, Tuple, Union, cast
 
+import aiofiles
 import httpx2
+from filelock import AsyncFileLock, FileLock
+from httpx2._decoders import MAX_DECODE_CHUNK_SIZE, SUPPORTED_DECODERS, ContentDecoder, MultiDecoder
 
 # Fix for issue #457: Force C locale for httpxthrottlecache to avoid locale-dependent date parsing
 # httpxthrottlecache uses time.strptime() which is locale-dependent. On non-English systems
@@ -27,6 +35,24 @@ except (locale.Error, ValueError):
 # test_verify_reaches_the_transport_params pins the behaviour the patch protected.
 from httpxthrottlecache import HTTPX_IMPL as _THROTTLECACHE_HTTPX_IMPL
 from httpxthrottlecache import HttpxThrottleCache
+from httpxthrottlecache.filecache.transport import (
+    CACHED_REDIRECTS as _CACHED_REDIRECTS,
+)
+from httpxthrottlecache.filecache.transport import (
+    CachingTransport as _UpstreamCachingTransport,
+)
+from httpxthrottlecache.filecache.transport import (
+    DualFileStream as _DualFileStream,
+)
+from httpxthrottlecache.filecache.transport import (
+    FileCache as _FileCache,
+)
+from httpxthrottlecache.ratelimiter import (
+    AsyncRateLimitingTransport as _UpstreamAsyncRateLimitingTransport,
+)
+from httpxthrottlecache.ratelimiter import (
+    RateLimitingTransport as _UpstreamRateLimitingTransport,
+)
 
 # httpxthrottlecache chooses its HTTP library once, at import: httpx2 when it can
 # import it, plain httpx otherwise, whichever extra was installed. Every except
@@ -44,6 +70,7 @@ if _THROTTLECACHE_HTTPX_IMPL != "httpx2":
     )
 
 from edgar.core import log, strtobool
+from edgar.exceptions import ValidationError
 from edgar.settings import get_edgar_data_directory, get_identity
 
 MAX_SUBMISSIONS_AGE_SECONDS = 30  # Check for submissions every 30 seconds (reduced from 10 min for Issue #471)
@@ -307,6 +334,677 @@ def _create_rate_limiter(requests_per_second: int):
     return Limiter(InMemoryBucket([rate]))
 
 
+_INCOMPLETE_GZIP_MESSAGE = "Incomplete gzip stream: compressed data ended before end-of-stream marker"
+
+
+def _content_encodings(headers: httpx2.Headers) -> list[str]:
+    values = headers.get_list("content-encoding", split_commas=True)
+    return [v.strip().lower() for v in values if v.strip().lower() not in ("", "identity")]
+
+
+def _has_gzip_encoding(headers: httpx2.Headers) -> bool:
+    return any(enc in ("gzip", "x-gzip") for enc in _content_encodings(headers))
+
+
+class _StrictGZipDecoder(ContentDecoder):
+    """Gzip ContentDecoder that enforces RFC 1952 end-of-stream and multi-member streams.
+
+    httpx2's built-in ``GZipDecoder.flush()`` calls ``zlib.decompressobj.flush()``
+    without checking ``decompressor.eof``, so a compressed stream cut before its
+    8-byte CRC32 + ISIZE trailer returns partial content silently, and
+    concatenated gzip members after the first are dropped in ``unused_data``.
+    """
+
+    def __init__(self, on_error: Optional[Callable[[], None]] = None) -> None:
+        self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        self.seen_data = False
+        self._on_error = on_error
+
+    def _fail(self, message: str, cause: Optional[BaseException] = None) -> None:
+        if self._on_error is not None:
+            self._on_error()
+        if cause is not None:
+            raise httpx2.DecodingError(message) from cause
+        raise httpx2.DecodingError(message)
+
+    def decode(self, data: bytes) -> Iterator[bytes]:
+        if not data:
+            return
+        self.seen_data = True
+        try:
+            if self.decompressor.eof:
+                data = self.decompressor.unused_data + data
+                self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+            while True:
+                decompressed = self.decompressor.decompress(data, MAX_DECODE_CHUNK_SIZE)
+                while decompressed or self.decompressor.unconsumed_tail:
+                    if decompressed:
+                        yield decompressed
+                    if not self.decompressor.unconsumed_tail:
+                        break
+                    decompressed = self.decompressor.decompress(
+                        self.decompressor.unconsumed_tail, MAX_DECODE_CHUNK_SIZE
+                    )
+                if not (self.decompressor.eof and self.decompressor.unused_data):
+                    break
+                data = self.decompressor.unused_data
+                self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        except zlib.error as exc:
+            self._fail(str(exc), exc)
+
+    def flush(self) -> Iterator[bytes]:
+        if not self.seen_data:
+            return
+        try:
+            flushed = self.decompressor.flush()
+        except zlib.error as exc:
+            self._fail(str(exc), exc)
+            return
+        if not self.decompressor.eof or self.decompressor.unused_data:
+            self._fail(_INCOMPLETE_GZIP_MESSAGE)
+        if flushed:
+            yield flushed
+
+
+def _build_strict_content_decoder(
+    headers: httpx2.Headers,
+    on_error: Optional[Callable[[], None]] = None,
+) -> Optional[ContentDecoder]:
+    """Build a ContentDecoder chain whose gzip stages enforce RFC 1952 EOF."""
+    if not _has_gzip_encoding(headers):
+        return None
+    codings = [
+        enc
+        for enc in _content_encodings(headers)
+        if enc in SUPPORTED_DECODERS or enc == "x-gzip"
+    ]
+    if not codings or len(codings) > MultiDecoder.max_decode_links:
+        return None
+    if len(codings) == 1:
+        return _StrictGZipDecoder(on_error=on_error)
+    multi = MultiDecoder([])
+    multi.children = [
+        _StrictGZipDecoder(on_error=on_error)
+        if coding in ("gzip", "x-gzip")
+        else SUPPORTED_DECODERS[coding]()
+        for coding in reversed(codings)
+    ]
+    return multi
+
+
+class _GzipStreamValidator:
+    """Validate raw wire gzip (including stacked encodings) in O(1) memory before cache commit."""
+
+    def __init__(
+        self,
+        headers: Optional[httpx2.Headers] = None,
+        request: Optional[httpx2.Request] = None,
+        on_error: Optional[Callable[[], None]] = None,
+    ) -> None:
+        decoder = (
+            _build_strict_content_decoder(headers, on_error=on_error)
+            if headers is not None
+            else None
+        )
+        self._decoder: ContentDecoder = decoder or _StrictGZipDecoder(on_error=on_error)
+        self._request = request
+
+    def _attach_request(self, exc: httpx2.DecodingError) -> httpx2.DecodingError:
+        if self._request is not None and getattr(exc, "_request", None) is None:
+            exc._request = self._request
+        return exc
+
+    def feed(self, chunk: bytes) -> None:
+        try:
+            for _ in self._decoder.decode(chunk):
+                pass
+        except httpx2.DecodingError as exc:
+            raise self._attach_request(exc) from exc.__cause__
+
+    def finish(self) -> None:
+        try:
+            for _ in self._decoder.flush():
+                pass
+        except httpx2.DecodingError as exc:
+            raise self._attach_request(exc) from exc.__cause__
+
+
+class _GzipValidatingSyncStream(httpx2.SyncByteStream):
+    def __init__(
+        self,
+        stream: httpx2.SyncByteStream,
+        headers: Optional[httpx2.Headers] = None,
+        request: Optional[httpx2.Request] = None,
+        on_error: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._stream = stream
+        self._headers = headers
+        self._request = request
+        self._on_error = on_error
+
+    def __iter__(self) -> Iterator[bytes]:
+        validator = _GzipStreamValidator(
+            headers=self._headers, request=self._request, on_error=self._on_error
+        )
+        for chunk in self._stream:
+            validator.feed(chunk)
+            yield chunk
+        validator.finish()
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class _GzipValidatingAsyncStream(httpx2.AsyncByteStream):
+    def __init__(
+        self,
+        stream: httpx2.AsyncByteStream,
+        headers: Optional[httpx2.Headers] = None,
+        request: Optional[httpx2.Request] = None,
+        on_error: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._stream = stream
+        self._headers = headers
+        self._request = request
+        self._on_error = on_error
+
+    async def __aiter__(self):
+        validator = _GzipStreamValidator(
+            headers=self._headers, request=self._request, on_error=self._on_error
+        )
+        async for chunk in self._stream:
+            validator.feed(chunk)
+            yield chunk
+        validator.finish()
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _GzipValidatingDualStream(httpx2.SyncByteStream, httpx2.AsyncByteStream):
+    """Dual sync/async stream wrapper for cached files >= streaming_cutoff or ByteStreams."""
+
+    def __init__(
+        self,
+        stream: Any,
+        headers: Optional[httpx2.Headers] = None,
+        request: Optional[httpx2.Request] = None,
+        on_error: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._stream = stream
+        self._headers = headers
+        self._request = request
+        self._on_error = on_error
+
+    def __iter__(self) -> Iterator[bytes]:
+        validator = _GzipStreamValidator(
+            headers=self._headers, request=self._request, on_error=self._on_error
+        )
+        for chunk in self._stream:
+            validator.feed(chunk)
+            yield chunk
+        validator.finish()
+
+    def close(self) -> None:
+        self._stream.close()
+
+    async def __aiter__(self):
+        validator = _GzipStreamValidator(
+            headers=self._headers, request=self._request, on_error=self._on_error
+        )
+        async for chunk in self._stream:
+            validator.feed(chunk)
+            yield chunk
+        validator.finish()
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+def _install_strict_gzip_decoder(
+    response: httpx2.Response,
+    on_error: Optional[Callable[[], None]] = None,
+) -> None:
+    if hasattr(response, "_content"):
+        return
+    decoder = _build_strict_content_decoder(response.headers, on_error=on_error)
+    if decoder is not None:
+        response._decoder = decoder
+
+
+def _guard_gzip_response(response: httpx2.Response, request: httpx2.Request) -> httpx2.Response:
+    if request.method == "HEAD" or response.status_code in (204, 304):
+        return response
+    if _build_strict_content_decoder(response.headers) is None:
+        return response
+    if hasattr(response, "_content"):
+        if isinstance(response.stream, httpx2.ByteStream):
+            raw = b"".join(response.stream)
+            response.stream = httpx2.ByteStream(raw)
+            response.is_stream_consumed = False
+            response.is_closed = False
+            delattr(response, "_content")
+            if hasattr(response, "_text"):
+                delattr(response, "_text")
+            _install_strict_gzip_decoder(response)
+            response.read()
+        return response
+    if isinstance(response.stream, httpx2.SyncByteStream) and isinstance(
+        response.stream, httpx2.AsyncByteStream
+    ):
+        # httpx2.ByteStream (e.g. VCR or mock stream) supports both sync and async
+        raw_stream = response.stream
+        response.stream = _GzipValidatingDualStream(
+            raw_stream, headers=response.headers, request=request
+        )
+    elif isinstance(response.stream, httpx2.SyncByteStream):
+        response.stream = _GzipValidatingSyncStream(
+            response.stream, headers=response.headers, request=request
+        )
+    elif isinstance(response.stream, httpx2.AsyncByteStream):
+        response.stream = _GzipValidatingAsyncStream(
+            response.stream, headers=response.headers, request=request
+        )
+    _install_strict_gzip_decoder(response)
+    return response
+
+
+def _evict_cache_entry(path: Path) -> None:
+    for candidate in (path, path.with_suffix(path.suffix + ".meta")):
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _validate_cached_gzip_file(
+    path: Path,
+    headers: httpx2.Headers,
+    req: httpx2.Request,
+    on_error: Callable[[], None],
+) -> None:
+    """Validate a cached gzip file on disk in O(1) memory before returning a HIT."""
+    validator = _GzipStreamValidator(headers=headers, request=req, on_error=on_error)
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(MAX_DECODE_CHUNK_SIZE)
+            if not chunk:
+                break
+            validator.feed(chunk)
+    validator.finish()
+
+
+class _SafeTeeToDisk(httpx2.SyncByteStream):
+    """Sync cache tee that commits to _tcache ONLY after clean, complete raw iteration."""
+
+    def __init__(
+        self,
+        resp: httpx2.Response,
+        path: Path,
+        locking: bool,
+        last_modified: Optional[str],
+        access_date: Optional[str],
+    ) -> None:
+        self.resp = resp
+        self.path = path
+        token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        self.tmp = path.with_name(f"{path.name}.{token}.tmp")
+        self.meta_tmp = path.with_name(f"{path.name}.{token}.meta.tmp")
+        self.lock = FileLock(str(path) + ".lock") if locking else None
+        self.mtime = int(parsedate_to_datetime(last_modified).timestamp()) if last_modified else None
+        self.atime = int(parsedate_to_datetime(access_date).timestamp()) if access_date else None
+        self._fh = None
+        self._committed = False
+
+    def _cleanup_incomplete(self) -> None:
+        if self._fh is not None and not self._fh.closed:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+        if not self._committed:
+            for candidate in (self.tmp, self.meta_tmp):
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if self.lock and getattr(self.lock, "is_locked", False):
+            self.lock.release()
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self.lock:
+            self.lock.acquire()
+        try:
+            self.tmp.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = open(self.tmp, "wb")
+            for chunk in self.resp.iter_raw():
+                self._fh.write(chunk)
+                yield chunk
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+            self._fh.close()
+            meta_path = self.path.with_suffix(self.path.suffix + ".meta")
+            headers = {
+                "content-type": self.resp.headers.get("content-type"),
+                "content-encoding": self.resp.headers.get("content-encoding"),
+            }
+            self.meta_tmp.write_text(
+                json.dumps({"fetched": self.atime, "origin_lm": self.mtime, "headers": headers}),
+                encoding="utf-8",
+            )
+            os.replace(self.meta_tmp, meta_path)
+            os.replace(self.tmp, self.path)
+            self._committed = True
+        finally:
+            self._cleanup_incomplete()
+
+    def close(self) -> None:
+        try:
+            self.resp.close()
+        finally:
+            self._cleanup_incomplete()
+
+
+class _SafeAsyncTeeToDisk(httpx2.AsyncByteStream):
+    """Async cache tee that commits to _tcache ONLY after clean, complete raw iteration."""
+
+    def __init__(
+        self,
+        resp: httpx2.Response,
+        path: Path,
+        locking: bool,
+        last_modified: Optional[str],
+        access_date: Optional[str],
+    ) -> None:
+        self.resp = resp
+        self.path = path
+        token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        self.tmp = path.with_name(f"{path.name}.{token}.tmp")
+        self.meta_tmp = path.with_name(f"{path.name}.{token}.meta.tmp")
+        self.lock = AsyncFileLock(str(path) + ".lock") if locking else None
+        self.mtime = int(parsedate_to_datetime(last_modified).timestamp()) if last_modified else None
+        self.atime = int(parsedate_to_datetime(access_date).timestamp()) if access_date else None
+        self._committed = False
+
+    def _unlink_tmp(self) -> None:
+        if not self._committed:
+            for candidate in (self.tmp, self.meta_tmp):
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def __aiter__(self):
+        if self.lock:
+            await self.lock.acquire()
+        try:
+            self.tmp.parent.mkdir(parents=True, exist_ok=True)
+            async with aiofiles.open(self.tmp, "wb") as f:
+                async for chunk in self.resp.aiter_raw():
+                    await f.write(chunk)
+                    yield chunk
+                await f.flush()
+            meta_path = self.path.with_suffix(self.path.suffix + ".meta")
+            headers = {
+                "content-type": self.resp.headers.get("content-type"),
+                "content-encoding": self.resp.headers.get("content-encoding"),
+            }
+            async with aiofiles.open(self.meta_tmp, "w", encoding="utf-8") as m:
+                await m.write(
+                    json.dumps({"fetched": self.atime, "origin_lm": self.mtime, "headers": headers})
+                )
+            os.replace(self.meta_tmp, meta_path)
+            os.replace(self.tmp, self.path)
+            self._committed = True
+        finally:
+            self._unlink_tmp()
+            if self.lock and getattr(self.lock, "is_locked", False):
+                await self.lock.release()
+
+    async def aclose(self) -> None:
+        try:
+            await self.resp.aclose()
+        finally:
+            self._unlink_tmp()
+            if self.lock and getattr(self.lock, "is_locked", False):
+                await self.lock.release()
+
+
+class RateLimitingTransport(_UpstreamRateLimitingTransport):
+    def handle_request(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+        response = super().handle_request(request, **kwargs)
+        return _guard_gzip_response(response, request)
+
+
+class AsyncRateLimitingTransport(_UpstreamAsyncRateLimitingTransport):
+    async def handle_async_request(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+        response = await super().handle_async_request(request, **kwargs)
+        return _guard_gzip_response(response, request)
+
+
+class _GuardedHTTPTransport(httpx2.HTTPTransport):
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        response = super().handle_request(request)
+        return _guard_gzip_response(response, request)
+
+
+class _GuardedAsyncHTTPTransport(httpx2.AsyncHTTPTransport):
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        response = await super().handle_async_request(request)
+        return _guard_gzip_response(response, request)
+
+
+class CachingTransport(_UpstreamCachingTransport):
+    """File-cache transport that never commits partial streams and evicts corrupt gzip hits."""
+
+    def _cache_hit_response(self, req: httpx2.Request, path: Path, status_code: int = 200):
+        meta = json.loads(path.with_suffix(path.suffix + ".meta").read_text(encoding="utf-8"))
+        date = formatdate(timeval=meta["fetched"], usegmt=True)
+        if meta.get("status") in _CACHED_REDIRECTS:
+            headers = [
+                ("x-cache", "HIT"),
+                ("location", meta["location"]),
+                ("Date", date),
+                ("content-length", "0"),
+            ]
+            return httpx2.Response(status_code=meta["status"], headers=headers, content=b"", request=req)
+
+        last_modified = formatdate(timeval=meta["origin_lm"], usegmt=True)
+        ct = meta.get("headers", {}).get("content-type", "application/octet-stream")
+        ce = meta.get("headers", {}).get("content-encoding")
+        size = os.path.getsize(path)
+
+        headers = [
+            ("x-cache", "HIT"),
+            ("content-length", str(size)),
+            ("Date", date),
+            ("Last-Modified", last_modified),
+        ]
+        if ce:
+            headers.append(("content-encoding", ce))
+        if ct:
+            headers.append(("content-type", ct))
+
+        evict = lambda: _evict_cache_entry(path)  # noqa: E731
+        if size < self.streaming_cutoff:
+            raw_bytes = path.read_bytes()
+            resp = httpx2.Response(
+                status_code=status_code,
+                headers=headers,
+                stream=httpx2.ByteStream(raw_bytes),
+                request=req,
+            )
+            _install_strict_gzip_decoder(resp, on_error=evict)
+            resp.read()
+            return resp
+
+        resp_headers = httpx2.Headers(headers)
+        stream: Union[httpx2.SyncByteStream, httpx2.AsyncByteStream] = _DualFileStream(path)
+        if req.method != "HEAD" and _build_strict_content_decoder(resp_headers) is not None:
+            _validate_cached_gzip_file(path, resp_headers, req, evict)
+            stream = _GzipValidatingDualStream(
+                stream, headers=resp_headers, request=req, on_error=evict
+            )
+        resp = httpx2.Response(
+            status_code=status_code,
+            headers=headers,
+            stream=stream,
+            request=req,
+        )
+        _install_strict_gzip_decoder(resp, on_error=evict)
+        return resp
+
+    def _cache_miss_response(
+        self,
+        req: httpx2.Request,
+        net: httpx2.Response,
+        path: Path,
+        tee_factory: Callable[..., Union[httpx2.SyncByteStream, httpx2.AsyncByteStream]],
+    ):
+        resp = super()._cache_miss_response(req, net, path, tee_factory)
+        if resp is not net:
+            _install_strict_gzip_decoder(resp, on_error=lambda: _evict_cache_entry(path))
+        return resp
+
+    def return_if_fresh(self, request: httpx2.Request) -> Tuple[Optional[httpx2.Response], Optional[Path]]:
+        had_caller_ims = "if-modified-since" in request.headers
+        try:
+            return super().return_if_fresh(request)
+        except (httpx2.DecodingError, OSError, json.JSONDecodeError, KeyError) as exc:
+            if not had_caller_ims:
+                request.headers.pop("if-modified-since", None)
+            query = request.url.query.decode() if request.url.query else ""
+            bad_path = self._cache.to_path(request.url.host, request.url.path, query)
+            _evict_cache_entry(bad_path)
+            log.warning(
+                "Evicted corrupted cached response for %s (%s); refetching from origin.",
+                request.url,
+                exc,
+            )
+            return None, None
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "GET":
+            return self.transport.handle_request(request)
+
+        had_caller_ims = "if-modified-since" in request.headers
+        response, path = self.return_if_fresh(request)
+        if response:
+            return response
+
+        net = self.transport.handle_request(request)
+        if net.status_code == 304 and path is not None:
+            net.read()
+            net.close()
+            try:
+                return self._cache_hit_response(request, path, status_code=304)
+            except (httpx2.DecodingError, OSError, json.JSONDecodeError, KeyError) as exc:
+                _evict_cache_entry(path)
+                log.warning(
+                    "Evicted corrupted cached response on 304 for %s (%s); refetching from origin.",
+                    request.url,
+                    exc,
+                )
+                if not had_caller_ims:
+                    request.headers.pop("if-modified-since", None)
+                net = self.transport.handle_request(request)
+
+        query = request.url.query.decode() if request.url.query else ""
+        cache_path = self._cache.to_path(request.url.host, request.url.path, query)
+        return self._cache_miss_response(request, net, cache_path, _SafeTeeToDisk)
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        transport = cast(httpx2.AsyncBaseTransport, self.transport)
+        if request.method != "GET":
+            return await transport.handle_async_request(request)
+
+        had_caller_ims = "if-modified-since" in request.headers
+        response, path = self.return_if_fresh(request)
+        if response:
+            return response
+
+        net: httpx2.Response = await transport.handle_async_request(request)
+        if net.status_code == 304 and path is not None:
+            await net.aread()
+            await net.aclose()
+            try:
+                return self._cache_hit_response(request, path, status_code=304)
+            except (httpx2.DecodingError, OSError, json.JSONDecodeError, KeyError) as exc:
+                _evict_cache_entry(path)
+                log.warning(
+                    "Evicted corrupted cached response on 304 for %s (%s); refetching from origin.",
+                    request.url,
+                    exc,
+                )
+                if not had_caller_ims:
+                    request.headers.pop("if-modified-since", None)
+                net = await transport.handle_async_request(request)
+
+        query = request.url.query.decode() if request.url.query else ""
+        cache_path = self._cache.to_path(request.url.host, request.url.path, query)
+        return self._cache_miss_response(request, net, cache_path, _SafeAsyncTeeToDisk)
+
+
+class _EdgarHttpThrottleCache(HttpxThrottleCache):
+    """HttpxThrottleCache wired to EdgarTools' gzip-validating and safe-tee transports."""
+
+    def _get_transport(self, bypass_cache: bool, httpx_transport_params: dict[str, Any]) -> httpx2.BaseTransport:
+        if self.backend == "primp":
+            return super()._get_transport(bypass_cache=bypass_cache, httpx_transport_params=httpx_transport_params)
+        if self.rate_limiter_enabled:
+            assert self.rate_limiter is not None
+            next_transport: httpx2.BaseTransport = RateLimitingTransport(
+                self.rate_limiter, **httpx_transport_params
+            )
+        else:
+            next_transport = _GuardedHTTPTransport(**httpx_transport_params)
+
+        if bypass_cache or self.cache_mode == "Disabled" or self.cache_mode is False:
+            return next_transport
+        if self.cache_mode == "FileCache":
+            assert self.cache_dir is not None
+            return CachingTransport(
+                cache_dir=self.cache_dir,
+                transport=next_transport,
+                cache_rules=self.cache_rules,
+            )
+        raise ValidationError(
+            f"Unsupported cache_mode: {self.cache_mode}",
+            parameter="cache_mode",
+            invalid_value=self.cache_mode,
+        )
+
+    def _get_async_transport(
+        self, bypass_cache: bool, httpx_transport_params: dict[str, Any]
+    ) -> httpx2.AsyncBaseTransport:
+        if self.backend == "primp":
+            return super()._get_async_transport(
+                bypass_cache=bypass_cache, httpx_transport_params=httpx_transport_params
+            )
+        if self.rate_limiter_enabled:
+            assert self.rate_limiter is not None
+            next_transport: httpx2.AsyncBaseTransport = AsyncRateLimitingTransport(
+                self.rate_limiter, **httpx_transport_params
+            )
+        else:
+            next_transport = _GuardedAsyncHTTPTransport(**httpx_transport_params)
+
+        if bypass_cache or self.cache_mode == "Disabled" or self.cache_mode is False:
+            return next_transport
+        if self.cache_mode == "FileCache":
+            assert self.cache_dir is not None
+            return CachingTransport(
+                cache_dir=self.cache_dir,
+                transport=next_transport,  # type: ignore[arg-type]
+                cache_rules=self.cache_rules,
+            )
+        raise ValidationError(
+            f"Unsupported cache_mode: {self.cache_mode}",
+            parameter="cache_mode",
+            invalid_value=self.cache_mode,
+        )
+
+
 def get_http_mgr(cache_enabled: bool = True, request_per_sec_limit: int = 9) -> HttpxThrottleCache:
     cache_mode: Literal[False, "Disabled", "Hishel-S3", "Hishel-File", "FileCache"]
     if cache_enabled:
@@ -316,7 +1014,7 @@ def get_http_mgr(cache_enabled: bool = True, request_per_sec_limit: int = 9) -> 
         cache_dir = None
         cache_mode = "Disabled"
 
-    http_mgr = HttpxThrottleCache(
+    http_mgr = _EdgarHttpThrottleCache(
         user_agent_factory=get_identity, cache_dir=cache_dir, cache_mode=cache_mode, request_per_sec_limit=request_per_sec_limit,
         rate_limiter=_create_rate_limiter(request_per_sec_limit),
         cache_rules = CACHE_RULES
@@ -384,6 +1082,23 @@ def uncached_http_client(**kwargs) -> Generator[httpx2.Client, None, None]:
     )
     with httpx2.Client(**params) as client:
         yield client
+
+
+def evict_cached_url(url: str) -> bool:
+    """Remove any FileCache entry for ``url``; returns True when no cached file remains."""
+    cache_dir = HTTP_MGR.cache_dir
+    if not cache_dir:
+        return True
+    cache_root = Path(cache_dir)
+    if not cache_root.exists():
+        return True
+    parsed = httpx2.URL(url)
+    if not parsed.host:
+        return True
+    query = parsed.query.decode() if parsed.query else ""
+    cache_path = _FileCache(cache_dir=cache_root).to_path(parsed.host, parsed.path, query)
+    _evict_cache_entry(cache_path)
+    return not cache_path.exists()
 
 
 def get_http_params():

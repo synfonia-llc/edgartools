@@ -9,8 +9,20 @@ if TYPE_CHECKING:
     from edgar._filings import Filing
     from edgar.filesystem import EdgarPath
 
+from stamina import retry
+
 from edgar.attachments import Attachment, Attachments, get_document_type, safe_attachment_filename, safe_attachment_path
-from edgar.httprequests import stream_with_retry
+from edgar.httprequests import (
+    BULK_RETRY_ATTEMPTS,
+    BULK_RETRY_TIMEOUT,
+    BULK_WAIT_MAX,
+    QUICK_RETRY_ATTEMPTS,
+    QUICK_WAIT_MAX,
+    RETRY_WAIT_INITIAL,
+    should_retry,
+    stream_with_retry,
+    wrap_transport_errors,
+)
 from edgar.sgml.filing_summary import FilingSummary
 from edgar.sgml.sgml_header import FilingHeader
 from edgar.sgml.sgml_parser import SGMLDocument, SGMLFormatType, SGMLParser, parse_document
@@ -18,22 +30,72 @@ from edgar.sgml.text_extraction import decode_document_content, primary_document
 from edgar.sgml.tools import is_xml
 
 
+@wrap_transport_errors
+@retry(
+    on=should_retry,
+    attempts=QUICK_RETRY_ATTEMPTS,
+    wait_initial=RETRY_WAIT_INITIAL,
+    wait_max=QUICK_WAIT_MAX,
+    wait_jitter=0.5,
+    wait_exp_base=2,
+)
+def _get_uncached_text(url: str) -> str:
+    from edgar.httpclient import uncached_http_client
+    from edgar.httprequests import _redirect_or_raise, _ssl_errors_as_verification_error, decode_content
+
+    with _ssl_errors_as_verification_error(url):
+        with uncached_http_client() as client:
+            response = client.get(url)
+            next_url = _redirect_or_raise(url, response)
+            if next_url is not None:
+                return _get_uncached_text(next_url)
+            return decode_content(response.content)
+
+
 def _fetch_url_directly(url: str) -> str:
     """
-    Refetch a URL past the HTTP cache, for when the cached response is empty or
-    truncated (#672).
+    Refetch a URL past a stale HTTP cache entry, evicting the bad cached file
+    so subsequent requests heal ``_tcache`` (#672).
 
-    It goes through `uncached_http_client`, so it still sends the user's
-    identity and waits on the shared rate limiter. It used to open a bare
-    httpx2.Client, which skipped the limiter (edgartools-ot9sn).
+    Goes through the shared client / rate limiter and user identity (edgartools-ot9sn),
+    with retry and ``TransportError`` wrapping on network or decoding failures.
     """
-    from edgar.httpclient import uncached_http_client
+    from edgar.httpclient import evict_cached_url
+    from edgar.httprequests import decode_content, get_with_retry
+    from edgar.settings import get_identity
 
-    with uncached_http_client() as client:
-        response = client.get(url)
-        return response.text
+    if evict_cached_url(url):
+        response = get_with_retry(url=url, identity_callable=get_identity)
+        return decode_content(response.content)
+    return _get_uncached_text(url)
 
 __all__ = ['iter_documents', 'list_documents', 'FilingSGML', 'FilingHeader']
+
+
+@wrap_transport_errors
+@retry(
+    on=should_retry,
+    attempts=BULK_RETRY_ATTEMPTS,
+    timeout=BULK_RETRY_TIMEOUT,
+    wait_initial=RETRY_WAIT_INITIAL,
+    wait_max=BULK_WAIT_MAX,
+    wait_jitter=0.5,
+    wait_exp_base=2,
+)
+def _download_url_lines(url: str, bypass_cache: bool = False) -> list[str]:
+    """Read all lines of an HTTP SGML stream inside the retry + TransportError boundary.
+
+    ``stream_with_retry`` yields the open ``Response`` before body iteration, so a
+    mid-stream ``DecodingError`` or ``RemoteProtocolError`` raised inside
+    ``response.iter_lines()`` would otherwise escape both ``@retry`` and
+    ``@wrap_transport_errors``.
+    """
+    lines: list[str] = []
+    for response in stream_with_retry(url, bypass_cache=bypass_cache):
+        for line in response.iter_lines():
+            if line is not None:
+                lines.append(line + "\n")
+    return lines
 
 
 def read_content(source: Union[str, Path, 'EdgarPath'], bypass_cache: bool = False) -> Iterator[str]:
@@ -57,12 +119,7 @@ def read_content(source: Union[str, Path, 'EdgarPath'], bypass_cache: bool = Fal
     from edgar.filesystem import EdgarPath
 
     if isinstance(source, str) and (source.startswith('http://') or source.startswith('https://')):
-        # Handle URL using stream_with_retry
-        for response in stream_with_retry(source, bypass_cache=bypass_cache):
-            # Process each line from the response and decode from bytes
-            for line in response.iter_lines():
-                if line is not None:
-                    yield line + "\n"
+        yield from _download_url_lines(source, bypass_cache=bypass_cache)
     elif isinstance(source, EdgarPath):
         # Handle EdgarPath (cloud or local via fsspec)
         import gzip
@@ -232,7 +289,18 @@ def parse_submission_text(content: str) -> Tuple[FilingHeader, DefaultDict[str, 
     # document body.
     parsed_count = sum(len(docs) for docs in documents.values())
     declared_count = header.document_count
-    if declared_count and 0 < parsed_count < declared_count - 1:
+    first_doc = content.find('<DOCUMENT>')
+    preamble = content[:first_doc] if first_doc >= 0 else content
+    preamble_stripped = preamble.lstrip().removeprefix('\ufeff').lstrip()
+    has_submission_wrapper = (
+        preamble_stripped.startswith('<SUBMISSION>')
+        or '<SEC-DOCUMENT>' in preamble
+        or '<IMS-DOCUMENT>' in preamble
+    )
+    if declared_count and (
+        0 < parsed_count < declared_count - 1
+        or (has_submission_wrapper and parsed_count == 0 and declared_count > 1)
+    ):
         logging.getLogger(__name__).warning(
             "SGML header declares %d public document(s) but only %d were parsed "
             "(accession %s). The submission may be truncated or malformed.",
@@ -491,16 +559,31 @@ class FilingSGML:
         # If content is empty/truncated and source is a URL, the cache may have stored
         # a bad response from a transient SEC outage. Retry with a direct fetch.
         is_url = isinstance(source, str) and source.startswith("http")
+        retried_direct = False
         if is_url and len(content.strip()) < 50:
-            import logging
             logging.getLogger(__name__).info(
-                f"Cached response is empty/truncated ({len(content)} bytes) for {source}, "
-                f"retrying with direct fetch"
+                "Cached response is empty/truncated (%d bytes) for %s, retrying with direct fetch",
+                len(content),
+                source,
             )
             content = _fetch_url_directly(source)
+            retried_direct = True
 
-        # Parse header and documents
-        header, documents = parse_submission_text(content)
+        # Parse header and documents; if a stale plain-text cache entry was cut off
+        # mid-submission (>= 50 bytes), refetch once past the cache for URL sources.
+        try:
+            header, documents = parse_submission_text(content)
+        except ValueError as exc:
+            if is_url and not retried_direct and "Truncated SGML content" in str(exc):
+                logging.getLogger(__name__).info(
+                    "Cached SGML submission is truncated for %s (%s), retrying with direct fetch",
+                    source,
+                    exc,
+                )
+                content = _fetch_url_directly(source)
+                header, documents = parse_submission_text(content)
+            else:
+                raise
 
         # Create FilingSGML instance
         return cls(header=header, documents=documents)
