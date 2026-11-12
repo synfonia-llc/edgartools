@@ -59,7 +59,7 @@ from edgar.display.styles import print_info, print_warning
 from edgar.documents import HTMLParser, ParserConfig
 from edgar.documents.exceptions import ParsingError
 from edgar.documents.extractors.chunk_extractor import chunk_html
-from edgar.exceptions import TransportError, http_status
+from edgar.exceptions import LocalDataNotFoundError, TransportError, http_status
 from edgar.filesystem import EdgarPath
 from edgar.filtering import filter_by_accession_number, filter_by_cik, filter_by_date, filter_by_exchange, filter_by_form, filter_by_ticker
 from edgar.headers import FilingDirectory, IndexHeaders
@@ -113,6 +113,22 @@ max_concurrent_http_connections = 10
 accession_number_re = re.compile(r"\d{10}-\d{2}-\d{6}$")
 
 xbrl_document_types = ['XBRL INSTANCE DOCUMENT', 'XBRL INSTANCE FILE', 'EXTRACTED XBRL INSTANCE DOCUMENT']
+
+
+_ORIG_IS_USING_LOCAL_STORAGE = is_using_local_storage
+
+
+def _using_local_storage() -> bool:
+    import edgar.storage as _storage
+    if is_using_local_storage is not _ORIG_IS_USING_LOCAL_STORAGE:
+        return is_using_local_storage()
+    return _storage.is_using_local_storage()
+
+
+def _is_strict_offline() -> bool:
+    """True when local storage is enabled and network fallback is disabled."""
+    import edgar.storage as _storage
+    return _using_local_storage() and not _storage.is_network_fallback_allowed()
 
 
 def is_valid_filing_date(filing_date: str) -> bool:
@@ -1495,6 +1511,8 @@ class Filing:
                         ciks.append(cik_int)
                 if ciks:
                     return sorted(list(set(ciks)))
+        except LocalDataNotFoundError as e:
+            log.debug(f"Skipping header multi-entity check in strict offline mode for {self.accession_no}: {e}")
         except Exception as e:
             # Log warning when header access fails
             log.warning(
@@ -1530,6 +1548,8 @@ class Filing:
                         })
                 if entities:
                     return entities
+        except LocalDataNotFoundError as e:
+            log.debug(f"Skipping header entity info check in strict offline mode for {self.accession_no}: {e}")
         except Exception as e:
             # Log warning when header access fails
             log.warning(
@@ -1552,6 +1572,8 @@ class Filing:
             header = self.header
             if header and header.filers and len(header.filers) > 1:
                 return True
+        except LocalDataNotFoundError as e:
+            log.debug(f"Skipping header multi-entity check in strict offline mode for {self.accession_no}: {e}")
         except Exception as e:
             # Log warning when header access fails
             log.warning(
@@ -1571,6 +1593,8 @@ class Filing:
         # If the document is not in the SGML then we have to go to the homepage
         if document:
             if document.extension == '.paper':
+                if _is_strict_offline():
+                    return document
                 # If the document is a paper filing, we return the scanned document if it exists
                 attachments = self.homepage.attachments
                 scanned_documents = attachments.query("document == 'scanned.pdf'")
@@ -1578,6 +1602,8 @@ class Filing:
                     return scanned_documents.get_by_index(0)
                 return self.homepage.primary_html_document
             return document
+        if _is_strict_offline():
+            return None
         return self.homepage.primary_html_document
 
     @property
@@ -1586,7 +1612,7 @@ class Filing:
         :return: a list of the primary documents on the filing, generally HTML or XHTML and optionally XML
         """
         documents = self.sgml().attachments.primary_documents
-        if len(documents) == 0:
+        if len(documents) == 0 and not _is_strict_offline():
             documents = self.homepage.primary_documents
         return documents
 
@@ -1612,7 +1638,7 @@ class Filing:
         """Identify the filing agent that prepared this filing (e.g. Workiva, Donnelley)."""
         from edgar.documents.agents import detect_filing_agent
         doc = self.sgml().attachments.primary_html_document
-        if not doc:
+        if not doc and not _is_strict_offline():
             doc = self.homepage.primary_html_document
         if doc and doc.content:
             return detect_filing_agent(doc.content)
@@ -1635,6 +1661,8 @@ class Filing:
         sgml = self.sgml()
         html = sgml.html()
         if not html:
+            if _is_strict_offline():
+                return None
             # primary_html_document is Optional: it is None when the homepage
             # lists no primary documents at all (edgartools-vwwl).
             document: Attachment = self.homepage.primary_html_document
@@ -1662,6 +1690,8 @@ class Filing:
                         rendered = xml_obj.to_html()
                         if rendered:
                             return rendered
+                if _is_strict_offline():
+                    return None
                 document = self.homepage.primary_html_document
                 if document is None:
                     return None
@@ -1682,7 +1712,7 @@ class Filing:
         """Returns the xml contents of the primary document if it is xml"""
         sgml = self.sgml()
         xml_content = sgml.xml()
-        if not xml_content:
+        if not xml_content and not _is_strict_offline():
             # Fallback: download XML from homepage attachment
             try:
                 document = self.homepage.primary_xml_document
@@ -1748,6 +1778,8 @@ class Filing:
         """
         try:
             sgml = self.sgml()
+        except LocalDataNotFoundError:
+            raise
         except Exception:
             return None
         if sgml is None:
@@ -1777,6 +1809,8 @@ class Filing:
         Download the text of the filing directly from the primary text sources.
         Either from the text url or the text extract attachment
         """
+        if _is_strict_offline():
+            return self.sgml().text() or ""
         text_extract_attachments = self.attachments.query("document_type == 'TEXT-EXTRACT'")
         if len(text_extract_attachments) > 0 and text_extract_attachments[0] is not None:
             text_extract_attachment = text_extract_attachments[0]
@@ -1787,11 +1821,22 @@ class Filing:
 
     def full_text_submission(self) -> str:
         """Return the complete text submission file"""
-        if is_using_local_storage():
+        import edgar.storage as _storage
+        if _using_local_storage():
             local_path = resolve_local_filing_path(str(self.filing_date), self.accession_no)
             if local_path is not None:
                 from edgar.sgml.sgml_common import read_content_as_string
                 return read_content_as_string(local_path)
+            if not _storage.is_network_fallback_allowed():
+                raise LocalDataNotFoundError(
+                    accession_no=self.accession_no,
+                    cik=self.cik,
+                    context={"accession_no": self.accession_no, "filing_date": str(self.filing_date)},
+                    suggestions=[
+                        f"download_filings(filing_date='{self.filing_date}')",
+                        "use_local_storage(..., allow_network_fallback=True)",
+                    ],
+                )
         downloaded = download_file(self.text_url, as_text=True)
         assert downloaded is not None
         return str(downloaded)
@@ -1934,6 +1979,16 @@ class Filing:
 
     @cached_property
     def filing_directory(self) -> FilingDirectory:
+        if _is_strict_offline():
+            raise LocalDataNotFoundError(
+                accession_no=self.accession_no,
+                cik=self.cik,
+                resource=f"Filing directory for {self.accession_no}",
+                suggestions=[
+                    "use filing.attachments or filing.sgml() to inspect local filing documents",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            )
         return FilingDirectory.load(self.base_dir)
 
     def _local_path(self) -> Union[Path, EdgarPath]:
@@ -1995,7 +2050,9 @@ class Filing:
         """
         if self._sgml:
             return self._sgml
-        if is_using_local_storage():
+        import edgar.storage as _storage
+        using_local = _using_local_storage()
+        if using_local:
             local_path = resolve_local_filing_path(str(self.filing_date), self.accession_no)
             if local_path is not None:
                 self._sgml = FilingSGML.from_source(local_path)
@@ -2006,11 +2063,20 @@ class Filing:
                 self._sgml = get_datamule_filing(self.accession_no)
 
         if self._sgml is None:
-            if is_using_local_storage():
-                # Network fallback is a supported mode (allow_network_fallback=True), so a
-                # genuine local miss is routine, not anomalous — keep this at debug to avoid
-                # per-filing noise in bulk loops. When fallback is disabled the code below
-                # raises, surfacing the problem directly.
+            if using_local:
+                if not _storage.is_network_fallback_allowed():
+                    raise LocalDataNotFoundError(
+                        accession_no=self.accession_no,
+                        cik=self.cik,
+                        context={"accession_no": self.accession_no, "filing_date": str(self.filing_date)},
+                        suggestions=[
+                            f"download_filings(filing_date='{self.filing_date}')",
+                            "use_local_storage(..., allow_network_fallback=True)",
+                        ],
+                    )
+                # Network fallback is enabled (allow_network_fallback=True), so a local miss
+                # is routine in hybrid setups — keep this at debug to avoid per-filing noise
+                # in bulk loops.
                 log.debug(
                     f"Filing bundle {self.accession_no} not found in local storage "
                     f"(searched the {self.filing_date} feed folder and adjacent days). "
@@ -2075,6 +2141,16 @@ class Filing:
         """
         Get the index headers for the filing. This is a listing of all the files in the filing directory
         """
+        if _is_strict_offline():
+            raise LocalDataNotFoundError(
+                accession_no=self.accession_no,
+                cik=self.cik,
+                resource=f"Index headers for {self.accession_no}",
+                suggestions=[
+                    "use filing.header.acceptance_datetime or filing.attachments from the local submission",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            )
         index_headers_url = f"{self.base_dir}/{self.accession_no}-index-headers.html"
         index_header_text = download_text(index_headers_url)
         if index_header_text is None:
@@ -2255,6 +2331,8 @@ class Filing:
 
         try:
             attachments = self.attachments
+        except LocalDataNotFoundError:
+            raise
         except Exception:
             attachments = []
 
@@ -2321,6 +2399,8 @@ class Filing:
         from edgar.search.grep import _grep_text
         try:
             text = self.text()
+        except LocalDataNotFoundError:
+            raise
         except Exception as e:
             log.debug(f"grep: could not extract filing text: {e}")
             return []
@@ -2359,6 +2439,16 @@ class Filing:
         :return: the FilingHomepage
         """
         if not self._filing_homepage:
+            if _is_strict_offline():
+                raise LocalDataNotFoundError(
+                    accession_no=self.accession_no,
+                    cik=self.cik,
+                    resource=f"Filing homepage for {self.accession_no}",
+                    suggestions=[
+                        "use filing.attachments or filing.sgml() to inspect local filing documents",
+                        "use_local_storage(..., allow_network_fallback=True)",
+                    ],
+                )
             self._filing_homepage = FilingHomepage.load(self.homepage_url)
         return self._filing_homepage
 
@@ -2399,7 +2489,19 @@ class Filing:
 
         filings = company.get_filings(accession_number=self.accession_no)
         if not filings or filings.empty:
-            if is_using_local_storage():
+            import edgar.storage as _storage
+            if _using_local_storage():
+                if not _storage.is_network_fallback_allowed():
+                    raise LocalDataNotFoundError(
+                        f"Filing {self.accession_no} not found in local submissions for CIK {self.cik} "
+                        f"and network fallback is disabled (allow_network_fallback=False).",
+                        accession_no=self.accession_no,
+                        cik=self.cik,
+                        suggestions=[
+                            "download_edgar_data(submissions=True)",
+                            "use_local_storage(..., allow_network_fallback=True)",
+                        ],
+                    )
                 # In this case the local storage is missing the filing so we have to download it
                 print_info(f"Filing {self.accession_no} not in local storage", "Downloading from SEC...")
                 from edgar.entity import download_entity_submissions_from_sec, parse_entity_submissions

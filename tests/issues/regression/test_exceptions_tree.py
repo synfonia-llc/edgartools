@@ -47,6 +47,7 @@ CONSTRUCTOR_ARGS = {
     "CompanyNotFoundError": ("NOSUCHTICKER",),
     "FilingNotFoundError": ("boom",),
     "CompanyFactsNotFoundError": (99999999,),
+    "LocalDataNotFoundError": (),
     "StatementNotFoundError": (),
     "SectionNotFoundError": ("boom",),
     "AttachmentNotFoundError": ("boom",),

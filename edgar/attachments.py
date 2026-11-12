@@ -32,7 +32,7 @@ from rich.text import Text
 
 from edgar.config import SEC_BASE_URL
 from edgar.documents.utils.html_utils import create_lxml_parser
-from edgar.exceptions import AttachmentNotFoundError, ValidationError
+from edgar.exceptions import AttachmentNotFoundError, LocalDataNotFoundError, ValidationError
 from edgar.core import binary_extensions, has_html_content, text_extensions
 from edgar.httpclient import async_http_client
 from edgar.httprequests import download_file, download_file_async, get_with_retry
@@ -430,6 +430,15 @@ class Attachment:
         if self.sgml_document:
             return self.sgml_document.content
         else:
+            import edgar.storage as _storage
+            if _storage.is_using_local_storage() and not _storage.is_network_fallback_allowed():
+                raise LocalDataNotFoundError(
+                    resource=f"Attachment {self.document!r}",
+                    suggestions=[
+                        "download_filings(...)",
+                        "use_local_storage(..., allow_network_fallback=True)",
+                    ],
+                )
             return download_file(self.url)
 
     @content.setter
@@ -913,6 +922,16 @@ class Attachments:
         if self.sgml:
             self.sgml.download(path, archive)
             return
+
+        import edgar.storage as _storage
+        if _storage.is_using_local_storage() and not _storage.is_network_fallback_allowed():
+            raise LocalDataNotFoundError(
+                resource="Filing attachments",
+                suggestions=[
+                    "download_filings(...)",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            )
 
         from edgar.core import run_async_or_sync
         downloaded_files = run_async_or_sync(Attachments._download_all_attachments(self._attachments))

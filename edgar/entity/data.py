@@ -4,6 +4,7 @@ Data classes for the Entity package.
 This module contains classes for working with entity data, including
 addresses, facts, and other structured data from SEC filings.
 """
+import json
 import re
 from functools import cached_property
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -15,6 +16,7 @@ from edgar.core import listify, log
 from edgar.dates import InvalidDateError
 from edgar.display.formatting import reverse_name
 from edgar.entity.filings import EntityFilings, empty_company_filings
+from edgar.exceptions import LocalDataNotFoundError
 from edgar.filtering import filter_by_date, filter_by_form, filter_by_year_quarter
 
 # Module-level import cache for lazy imports
@@ -357,29 +359,88 @@ class EntityData:
         This method implements the lazy loading behavior of filings.
         When first creating an entity, only the most recent filings are loaded
         to keep API response times fast. When more filings are needed, this
-        method will load additional filings from the SEC.
+        method will load additional filings from local storage or the SEC.
         """
         # If we have no files to load, we're done
         if not self._files:
             return
 
-        # Import locally to avoid circular imports using the lazy import cache
-        download_json = lazy_import('edgar.httprequests.download_json')
+        import edgar.storage as _storage
+        using_local = _storage.is_using_local_storage()
+        strict_offline = using_local and not _storage.is_network_fallback_allowed()
+        submissions_dir = _storage.get_edgar_data_directory() / "submissions" if using_local else None
 
-        # Load additional filings from the SEC
+        # Load additional filings from local storage (if present) or the SEC
         from edgar.config import SEC_DATA_URL
+        pagination_keys = (
+            'accessionNumber', 'filingDate', 'reportDate', 'acceptanceDateTime',
+            'act', 'form', 'fileNumber', 'items', 'size', 'isXBRL',
+            'isInlineXBRL', 'primaryDocument', 'primaryDocDescription',
+        )
         filing_tables = [self.filings.data]
         for file in self._files:
-            submissions = download_json(f"{SEC_DATA_URL}/submissions/" + file['name'])
-            filing_table = extract_company_filings_table(submissions)
+            filing_table = None
+            file_name = file['name']
+            if submissions_dir is not None:
+                local_file = submissions_dir / file_name
+                if local_file.exists():
+                    try:
+                        raw_parsed = local_file.read_text(encoding='utf-8')
+                        parsed = json.loads(raw_parsed)
+                        if (
+                            not isinstance(parsed, dict)
+                            or not all(isinstance(parsed.get(k), list) for k in pagination_keys)
+                            or len({len(parsed[k]) for k in pagination_keys}) > 1
+                        ):
+                            raise json.JSONDecodeError(
+                                f"Expected JSON object of equal-length column lists in {file_name}",
+                                raw_parsed,
+                                0,
+                            )
+                        filing_table = extract_company_filings_table(parsed)
+                    except (
+                        json.JSONDecodeError,
+                        UnicodeDecodeError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        pa.ArrowInvalid,
+                    ) as e:
+                        if strict_offline:
+                            raise LocalDataNotFoundError(
+                                f"Corrupted submissions pagination file {file_name} for CIK {self.cik} "
+                                f"in local storage and network fallback is disabled (allow_network_fallback=False).",
+                                cik=self.cik,
+                                suggestions=[
+                                    "download_edgar_data(submissions=True)",
+                                    "use_local_storage(..., allow_network_fallback=True)",
+                                ],
+                            ) from e
+                        log.warning(f"Corrupted local submissions file {local_file}: {e}. Falling back to SEC...")
+            if filing_table is None:
+                if strict_offline:
+                    raise LocalDataNotFoundError(
+                        f"Submissions pagination file {file_name} for CIK {self.cik} not found in local storage "
+                        f"and network fallback is disabled (allow_network_fallback=False).",
+                        cik=self.cik,
+                        context={"cik": self.cik, "file": file_name},
+                        suggestions=[
+                            "download_edgar_data(submissions=True)",
+                            "use_local_storage(..., allow_network_fallback=True)",
+                        ],
+                    )
+                download_json = lazy_import('edgar.httprequests.download_json')
+                submissions = download_json(f"{SEC_DATA_URL}/submissions/" + file_name)
+                filing_table = extract_company_filings_table(submissions)
             filing_tables.append(filing_table)
 
         # Combine all filing tables
         combined_tables = pa.concat_tables(filing_tables)
 
-        # Update filings
+        # Update filings and clear pending pagination list
         EntityFilings = lazy_import('edgar.entity.filings.EntityFilings')
         self.filings = EntityFilings(combined_tables, cik=self.cik, company_name=self.name)
+        self._files = []
 
     def get_filings(self,
                     year: Optional[Union[int, List[int]]] = None,

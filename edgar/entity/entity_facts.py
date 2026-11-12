@@ -42,7 +42,13 @@ from edgar.httprequests import download_json
 from edgar.storage import get_edgar_data_directory, is_using_local_storage
 
 
-from edgar.exceptions import CompanyFactsNotFoundError, TransportError, ValidationError, http_status
+from edgar.exceptions import (
+    CompanyFactsNotFoundError,
+    LocalDataNotFoundError,
+    TransportError,
+    ValidationError,
+    http_status,
+)
 
 
 def download_company_facts_from_sec(cik: int) -> Dict[str, Any]:
@@ -266,8 +272,14 @@ class EntityFacts:
         when the user only needs raw facts, shares_outstanding, or TTM metrics.
         """
         if self._sic_code is None and self._sic_resolver is not None:
-            self._sic_code, self._ticker = self._sic_resolver()
-            self._sic_resolver = None
+            try:
+                self._sic_code, self._ticker = self._sic_resolver()
+            except LocalDataNotFoundError:
+                from edgar.reference.tickers import find_ticker
+                if not self._ticker and self.cik is not None:
+                    self._ticker = find_ticker(self.cik) or None
+            finally:
+                self._sic_resolver = None
 
     def _suggest_concepts(self, query: str, n: int = 3) -> List[str]:
         """Return up to n concept keys similar to query, using difflib."""

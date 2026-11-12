@@ -12,7 +12,7 @@ from httpx2 import Timeout
 
 from edgar.core import listify, log
 from edgar.settings import get_edgar_data_directory
-from edgar.exceptions import http_status
+from edgar.exceptions import LocalDataNotFoundError, http_status
 from edgar.httprequests import download_file, download_json, get_once, inspect_response
 from edgar.reference.data.common import read_csv_from_package, read_parquet_from_package
 
@@ -143,17 +143,52 @@ def load_company_tickers_from_package() -> Optional[pd.DataFrame]:
         return None
 
 
+_REFERENCE_SUGGESTIONS = (
+    "download_edgar_data(reference=True)",
+    "use_local_storage(..., allow_network_fallback=True)",
+)
+
+
+def _read_local_reference_json(filename: str, parser, *, missing_ok: bool = False):
+    """Read and validate ``reference/<filename>`` from local storage."""
+    import edgar.storage as _storage
+    strict_offline = _storage.is_using_local_storage() and not _storage.is_network_fallback_allowed()
+    local_file = get_edgar_data_directory() / "reference" / filename
+    if not local_file.exists():
+        if strict_offline and not missing_ok:
+            raise LocalDataNotFoundError(resource=filename, suggestions=list(_REFERENCE_SUGGESTIONS))
+        return None
+    try:
+        raw_text = local_file.read_text(encoding="utf-8")
+        return parser(json.loads(raw_text), raw_text)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError) as e:
+        if strict_offline:
+            raise LocalDataNotFoundError(
+                f"Corrupted reference file {filename} in local storage and "
+                f"network fallback is disabled (allow_network_fallback=False).",
+                resource=filename,
+                suggestions=list(_REFERENCE_SUGGESTIONS),
+            ) from e
+        log.warning(f"Failed to load local {filename} from {local_file}: {e}")
+        return None
+
+
+def _parse_company_tickers_dict(data: Any, raw_text: str) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise json.JSONDecodeError("Expected JSON object", raw_text, 0)
+    for item in data.values():
+        if not isinstance(item, dict) or not isinstance(item.get("ticker"), str):
+            raise json.JSONDecodeError("Invalid company_tickers.json entry", raw_text, 0)
+        int(item["cik_str"])
+    return data
+
+
 def load_tickers_from_local() -> Optional[Dict[str, Any]]:
     """
     Load tickers from local downloaded data (used with EDGAR_USE_LOCAL_DATA).
     """
-    reference_dir = get_edgar_data_directory() / "reference"
-    if not reference_dir.exists():
-        return None
-    company_tickers_file = reference_dir / os.path.basename(build_company_tickers_url())
-    if not company_tickers_file.exists():
-        return None
-    return json.loads(company_tickers_file.read_text())
+    filename = os.path.basename(build_company_tickers_url())
+    return _read_local_reference_json(filename, _parse_company_tickers_dict, missing_ok=True)
 
 
 def get_company_tickers(
@@ -229,12 +264,21 @@ def _get_company_tickers_raw() -> pd.DataFrame:
         return df
 
     # Priority 2: Try local downloaded data (if EDGAR_USE_LOCAL_DATA)
+    import edgar.storage as _storage
     tickers_json = None
-    if os.getenv("EDGAR_USE_LOCAL_DATA"):
+    if _storage.is_using_local_storage():
         tickers_json = load_tickers_from_local()
 
     # Priority 3: Fetch from SEC API
     if tickers_json is None:
+        if _storage.is_using_local_storage() and not _storage.is_network_fallback_allowed():
+            raise LocalDataNotFoundError(
+                resource="company_tickers.json",
+                suggestions=[
+                    "download_edgar_data(reference=True)",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            )
         try:
             tickers_json = download_json(build_company_tickers_url())
         except Exception as e:
@@ -249,7 +293,7 @@ def _get_company_tickers_raw() -> pd.DataFrame:
     for item in tickers_json.values():
         ciks.append(int(item['cik_str']))
         tickers.append(item['ticker'])
-        companies.append(item['title'])
+        companies.append(item.get('title', ''))
 
     return pd.DataFrame({
         'cik': ciks,
@@ -282,7 +326,8 @@ def get_cik_tickers_from_ticker_txt():
     Use get_company_tickers() instead, which uses the bundled parquet data.
     """
     try:
-        if os.getenv("EDGAR_USE_LOCAL_DATA"):
+        import edgar.storage as _storage
+        if _storage.is_using_local_storage():
             ticker_txt = load_cik_tickers_from_local()
             if not ticker_txt:
                 # Don't try to fetch from SEC - endpoint is deprecated
@@ -431,12 +476,38 @@ def find_ticker_safe(cik: Union[int, str]) -> Optional[str]:
         return None
 
 @lru_cache(maxsize=1)
+def _fetch_company_ticker_name_exchange() -> pd.DataFrame:
+    data = download_json(build_company_tickers_exchange_url())
+    return pd.DataFrame(data['data'], columns=data['fields'])
+
+
+def _parse_exchange_tickers_df(data: Any, raw_text: str) -> pd.DataFrame:
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get('fields'), list)
+        or not isinstance(data.get('data'), list)
+        or not {'cik', 'name', 'ticker', 'exchange'}.issubset(data['fields'])
+        or not all(isinstance(row, (list, tuple)) for row in data['data'])
+    ):
+        raise json.JSONDecodeError("Expected JSON object with 'fields' and 'data' lists", raw_text, 0)
+    return pd.DataFrame(data['data'], columns=data['fields'])
+
+
 def get_company_ticker_name_exchange():
     """
     Return a DataFrame with columns [cik	name	ticker	exchange]
     """
-    data = download_json(build_company_tickers_exchange_url())
-    return pd.DataFrame(data['data'], columns=data['fields'])
+    import edgar.storage as _storage
+    if _storage.is_using_local_storage():
+        filename = os.path.basename(build_company_tickers_exchange_url())
+        df = _read_local_reference_json(filename, _parse_exchange_tickers_df)
+        if df is not None:
+            return df
+    return _fetch_company_ticker_name_exchange()
+
+
+get_company_ticker_name_exchange.cache_clear = _fetch_company_ticker_name_exchange.cache_clear
+get_company_ticker_name_exchange.cache_info = _fetch_company_ticker_name_exchange.cache_info
 
 
 def get_companies_by_exchange(exchange: Union[List[str], str]):
@@ -453,14 +524,38 @@ def get_companies_by_exchange(exchange: Union[List[str], str]):
 
 
 @lru_cache(maxsize=1)
+def _fetch_mutual_fund_tickers() -> pd.DataFrame:
+    data = download_json(build_mutual_fund_tickers_url())
+    return pd.DataFrame(data['data'], columns=['cik', 'seriesId', 'classId', 'ticker'])
+
+
+def _parse_mutual_fund_tickers_df(data: Any, raw_text: str) -> pd.DataFrame:
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get('data'), list)
+        or not all(isinstance(row, (list, tuple)) for row in data['data'])
+    ):
+        raise json.JSONDecodeError("Expected JSON object with 'data' row list", raw_text, 0)
+    return pd.DataFrame(data['data'], columns=['cik', 'seriesId', 'classId', 'ticker'])
+
+
 def get_mutual_fund_tickers():
     """
     Get mutual fund tickers.
     This returns a dataframe with columns
         cik    seriesId     classId ticker
     """
-    data = download_json(build_mutual_fund_tickers_url())
-    return pd.DataFrame(data['data'], columns=['cik', 'seriesId', 'classId', 'ticker'])
+    import edgar.storage as _storage
+    if _storage.is_using_local_storage():
+        filename = os.path.basename(build_mutual_fund_tickers_url())
+        df = _read_local_reference_json(filename, _parse_mutual_fund_tickers_df)
+        if df is not None:
+            return df
+    return _fetch_mutual_fund_tickers()
+
+
+get_mutual_fund_tickers.cache_clear = _fetch_mutual_fund_tickers.cache_clear
+get_mutual_fund_tickers.cache_info = _fetch_mutual_fund_tickers.cache_info
 
 
 # The ticker -> CIK dict, memoized against the frame it was built from rather
@@ -521,10 +616,30 @@ def _get_live_company_cik_lookup() -> Optional[dict]:
         return None
 
 
+def _get_local_company_cik_lookup() -> Optional[dict]:
+    """Build a ticker->CIK lookup from local reference/company_tickers.json if present."""
+    tickers_json = load_tickers_from_local()
+    if not tickers_json:
+        return None
+    lookup = {}
+    for item in tickers_json.values():
+        ticker = item['ticker'].upper()
+        cik = int(item['cik_str'])
+        lookup[ticker] = cik
+        base = ticker.split('-')[0]
+        if base not in lookup:
+            lookup[base] = cik
+    return lookup
+
+
 def find_company_cik(ticker):
     ticker = ticker.upper().replace('.', '-')
-    if os.getenv("EDGAR_USE_LOCAL_DATA"):
-        lookups = (get_company_cik_lookup, _get_live_company_cik_lookup)
+    import edgar.storage as _storage
+    if _storage.is_using_local_storage():
+        if _storage.is_network_fallback_allowed():
+            lookups = (get_company_cik_lookup, _get_local_company_cik_lookup, _get_live_company_cik_lookup)
+        else:
+            lookups = (get_company_cik_lookup, _get_local_company_cik_lookup)
     else:
         # SEC's live file first: the bundle is a snapshot, and a ticker that moves
         # to a new registrant after it is taken keeps answering the old CIK
@@ -589,7 +704,12 @@ def find_cik(ticker):
         return cik
 
     # If not found, check mutual fund/ETF CIKs
-    cik = find_mutual_fund_cik(ticker)
+    try:
+        cik = find_mutual_fund_cik(ticker)
+    except LocalDataNotFoundError as e:
+        if e.__cause__ is not None:
+            raise
+        cik = None
     if cik is not None:
         return cik
 

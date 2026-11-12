@@ -54,6 +54,7 @@ __all__ = [
     "CompanyNotFoundError",
     "FilingNotFoundError",
     "CompanyFactsNotFoundError",
+    "LocalDataNotFoundError",
     "StatementNotFoundError",
     "SectionNotFoundError",
     "AttachmentNotFoundError",
@@ -334,6 +335,50 @@ class CompanyFactsNotFoundError(NotFoundError):
         if not message:
             message = f"No Company facts found for cik {cik}"
         super().__init__(message, **kwargs)
+
+
+class LocalDataNotFoundError(NotFoundError):
+    """Requested SEC data is not in local storage and network fallback is disabled.
+
+    Raised when ``use_local_storage(..., allow_network_fallback=False)`` is active
+    and the requested filing bundle, submissions JSON, or reference file is absent
+    from local storage.
+    """
+
+    def __init__(self,
+                 message: str = "",
+                 context: Optional[Dict[str, Any]] = None,
+                 suggestions: Optional[List[str]] = None,
+                 *,
+                 accession_no: Optional[str] = None,
+                 cik: Optional[int] = None,
+                 resource: Optional[str] = None,
+                 docs_url: Optional[str] = None):
+        if not message:
+            if accession_no:
+                message = (
+                    f"Filing {accession_no} not found in local storage and "
+                    f"network fallback is disabled (allow_network_fallback=False)."
+                )
+            elif cik is not None:
+                message = (
+                    f"Submissions for CIK {cik} not found in local storage and "
+                    f"network fallback is disabled (allow_network_fallback=False)."
+                )
+            elif resource:
+                message = (
+                    f"{resource} not found in local storage and "
+                    f"network fallback is disabled (allow_network_fallback=False)."
+                )
+            else:
+                message = (
+                    "Requested SEC data not found in local storage and "
+                    "network fallback is disabled (allow_network_fallback=False)."
+                )
+        super().__init__(message, context, suggestions, docs_url=docs_url)
+        self.accession_no = accession_no
+        self.cik = cik
+        self.resource = resource
 
 
 class StatementNotFoundError(NotFoundError):

@@ -14,7 +14,7 @@ from tqdm.auto import tqdm
 
 from edgar.core import log, run_async_or_sync, strtobool
 from edgar.dates import extract_dates, filing_date_to_year_quarters
-from edgar.exceptions import EdgarError, TransportError, ValidationError, http_status
+from edgar.exceptions import EdgarError, LocalDataNotFoundError, TransportError, ValidationError, http_status
 from edgar.httprequests import download_bulk_data, download_datafile, download_text, inspect_response
 from edgar.settings import get_edgar_data_directory
 from edgar.urls import build_company_tickers_exchange_url, build_company_tickers_url, build_mutual_fund_tickers_url, build_ticker_url
@@ -32,6 +32,7 @@ __all__ = ['download_edgar_data',
            'use_local_storage',
            'is_using_local_storage',
            'is_network_fallback_allowed',
+           'LocalDataNotFoundError',
            'set_local_storage_path',
            'download_filings',
            'local_filing_path',

@@ -8,9 +8,18 @@ import httpx2
 
 from edgar.core import log
 from edgar.entity.data import parse_entity_submissions
-from edgar.exceptions import TransportError, http_status
+from edgar.exceptions import LocalDataNotFoundError, TransportError, http_status
 from edgar.httprequests import download_json
 from edgar.storage import get_edgar_data_directory, is_using_local_storage
+
+_ORIG_IS_USING_LOCAL_STORAGE = is_using_local_storage
+
+
+def _using_local_storage() -> bool:
+    import edgar.storage as _storage
+    if is_using_local_storage is not _ORIG_IS_USING_LOCAL_STORAGE:
+        return is_using_local_storage()
+    return _storage.is_using_local_storage()
 
 __all__ = [
     'get_entity_submissions',
@@ -22,7 +31,30 @@ __all__ = [
 ]
 
 
-def _merge_additional_local_filings(submissions_json: Dict[str, Any], submissions_dir) -> None:
+_SUBMISSIONS_FILING_KEYS = (
+    'accessionNumber',
+    'filingDate',
+    'reportDate',
+    'acceptanceDateTime',
+    'act',
+    'form',
+    'fileNumber',
+    'items',
+    'size',
+    'isXBRL',
+    'isInlineXBRL',
+    'primaryDocument',
+    'primaryDocDescription',
+)
+
+
+def _merge_additional_local_filings(
+    submissions_json: Dict[str, Any],
+    submissions_dir,
+    *,
+    strict_offline: bool = False,
+    cik: Optional[int] = None,
+) -> None:
     """
     Merge additional pagination files into the main submissions JSON.
 
@@ -31,35 +63,82 @@ def _merge_additional_local_filings(submissions_json: Dict[str, Any], submission
     reads those local files and merges their filing data into filings.recent,
     so all filings are available without needing network requests.
 
-    Modifies submissions_json in place. Clears the files array after merging.
+    Modifies submissions_json in place. Keeps only unmerged files in the files array.
     """
-    files = submissions_json.get('filings', {}).get('files', [])
+    if not isinstance(submissions_json, dict):
+        return
+    filings_obj = submissions_json.get('filings')
+    if not isinstance(filings_obj, dict):
+        return
+    files = filings_obj.get('files', [])
     if not files:
         return
 
-    recent = submissions_json['filings']['recent']
+    recent = filings_obj.get('recent')
+    if not isinstance(recent, dict):
+        return
     merged_count = 0
+    remaining_files = []
 
     for file_ref in files:
         additional_file = submissions_dir / file_ref['name']
         if not additional_file.exists():
+            remaining_files.append(file_ref)
             continue
         try:
-            additional_data = json.loads(additional_file.read_text())
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            raw_additional = additional_file.read_text(encoding='utf-8')
+            additional_data = json.loads(raw_additional)
+            if (
+                not isinstance(additional_data, dict)
+                or not all(isinstance(additional_data.get(k), list) for k in _SUBMISSIONS_FILING_KEYS)
+            ):
+                raise json.JSONDecodeError(
+                    f"Expected JSON object of column lists in {additional_file.name}",
+                    raw_additional,
+                    0,
+                )
+            row_count = len(additional_data['accessionNumber'])
+            if any(len(additional_data[k]) != row_count for k in _SUBMISSIONS_FILING_KEYS) or any(
+                not isinstance(additional_data[k], list) or len(additional_data[k]) != row_count
+                for k, v in recent.items()
+                if isinstance(v, list) and k in additional_data
+            ):
+                raise json.JSONDecodeError(
+                    f"Mismatched column list lengths in {additional_file.name}",
+                    raw_additional,
+                    0,
+                )
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            if strict_offline:
+                resolved_cik = cik if cik is not None else submissions_json.get('cik')
+                cik_val = int(resolved_cik) if resolved_cik is not None else None
+                raise LocalDataNotFoundError(
+                    f"Corrupted submissions pagination file {additional_file.name}"
+                    + (f" for CIK {cik_val}" if cik_val is not None else "")
+                    + " in local storage and network fallback is disabled (allow_network_fallback=False).",
+                    cik=cik_val,
+                    suggestions=[
+                        "download_edgar_data(submissions=True)",
+                        "use_local_storage(..., allow_network_fallback=True)",
+                    ],
+                ) from e
             log.warning(f"Skipping corrupted local file: {additional_file}")
+            remaining_files.append(file_ref)
             continue
 
         # Merge each field by extending the recent arrays
-        for key in recent:
+        for key, recent_vals in recent.items():
+            if not isinstance(recent_vals, list):
+                continue
             if key in additional_data:
-                recent[key].extend(additional_data[key])
+                recent_vals.extend(additional_data[key])
+            else:
+                recent_vals.extend([None] * row_count)
 
-        merged_count += len(additional_data.get('accessionNumber', []))
+        merged_count += row_count
 
+    submissions_json['filings']['files'] = remaining_files
     if merged_count > 0:
-        # Clear files array since all data is now in recent
-        submissions_json['filings']['files'] = []
         log.debug(f"Merged {merged_count} additional filings from local storage")
 
 
@@ -67,18 +146,40 @@ def load_company_submissions_from_local(cik: int) -> Optional[Dict[str, Any]]:
     """
     Load company submissions from local data.
 
-    If the cached file is corrupted or empty, it will be re-downloaded automatically.
+    If the cached file is corrupted or empty, it will be re-downloaded automatically
+    when network fallback is allowed. When ``allow_network_fallback=False``, missing
+    or corrupted local submissions raise ``LocalDataNotFoundError``.
     Also merges any additional pagination files (e.g., -submissions-001.json) that
     exist locally from the bulk submissions download.
     """
+    import edgar.storage as _storage
+    strict_offline = _using_local_storage() and not _storage.is_network_fallback_allowed()
+    cik_int = int(cik) if isinstance(cik, str) else cik
     submissions_dir = get_edgar_data_directory() / "submissions"
     if not submissions_dir.exists():
+        if strict_offline:
+            raise LocalDataNotFoundError(
+                cik=cik_int,
+                context={"cik": cik_int, "submissions_dir": str(submissions_dir)},
+                suggestions=[
+                    "download_edgar_data(submissions=True)",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            )
         return None
-    cik_int = int(cik) if isinstance(cik, str) else cik
     submissions_file = submissions_dir / f"CIK{cik_int:010}.json"
 
-    # If file doesn't exist, download it
+    # If file doesn't exist, download it when fallback is allowed
     if not submissions_file.exists():
+        if strict_offline:
+            raise LocalDataNotFoundError(
+                cik=cik_int,
+                context={"cik": cik_int, "submissions_file": submissions_file.name},
+                suggestions=[
+                    "download_edgar_data(submissions=True)",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            )
         submissions_json = download_entity_submissions_from_sec(cik)
         if submissions_json:
             with open(submissions_file, "w", encoding='utf-8') as f:
@@ -87,8 +188,41 @@ def load_company_submissions_from_local(cik: int) -> Optional[Dict[str, Any]]:
 
     # File exists, try to parse it
     try:
-        submissions_json = json.loads(submissions_file.read_text())
+        raw_submissions = submissions_file.read_text(encoding='utf-8')
+        submissions_json = json.loads(raw_submissions)
+        filings_obj = submissions_json.get('filings') if isinstance(submissions_json, dict) else None
+        recent_obj = filings_obj.get('recent') if isinstance(filings_obj, dict) else None
+        if (
+            not isinstance(submissions_json, dict)
+            or 'cik' not in submissions_json
+            or 'addresses' not in submissions_json
+            or not isinstance(recent_obj, dict)
+            or not isinstance(recent_obj.get('accessionNumber'), list)
+            or (
+                recent_obj['accessionNumber']
+                and any(
+                    not isinstance(recent_obj.get(k), list)
+                    or len(recent_obj[k]) != len(recent_obj['accessionNumber'])
+                    for k in _SUBMISSIONS_FILING_KEYS
+                )
+            )
+        ):
+            raise json.JSONDecodeError(
+                f"Expected valid submissions JSON object in {submissions_file.name}",
+                raw_submissions,
+                0,
+            )
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        if strict_offline:
+            raise LocalDataNotFoundError(
+                f"Corrupted submissions file {submissions_file.name} for CIK {cik_int} in local storage "
+                f"and network fallback is disabled (allow_network_fallback=False).",
+                cik=cik_int,
+                suggestions=[
+                    "download_edgar_data(submissions=True)",
+                    "use_local_storage(..., allow_network_fallback=True)",
+                ],
+            ) from e
         # File is corrupted, log warning and re-download
         log.warning(f"Corrupted submissions cache file for CIK {cik}: {e}. Re-downloading...")
         try:
@@ -109,7 +243,12 @@ def load_company_submissions_from_local(cik: int) -> Optional[Dict[str, Any]]:
             return None
 
     # Merge additional pagination files from local storage
-    _merge_additional_local_filings(submissions_json, submissions_dir)
+    _merge_additional_local_filings(
+        submissions_json,
+        submissions_dir,
+        strict_offline=strict_offline,
+        cik=cik_int,
+    )
     return submissions_json
 
 
@@ -154,9 +293,19 @@ def get_entity_submissions(cik: int) -> Optional[Any]:
         Optional[EntityData]: The entity data, or None if not found
     """
     # Check the environment var EDGAR_USE_LOCAL_DATA
-    if is_using_local_storage():
+    import edgar.storage as _storage
+    if _using_local_storage():
         submissions_json = load_company_submissions_from_local(cik)
         if not submissions_json:
+            if not _storage.is_network_fallback_allowed():
+                cik_int = int(cik) if isinstance(cik, str) else cik
+                raise LocalDataNotFoundError(
+                    cik=cik_int,
+                    suggestions=[
+                        "download_edgar_data(submissions=True)",
+                        "use_local_storage(..., allow_network_fallback=True)",
+                    ],
+                )
             submissions_json = download_entity_submissions_from_sec(cik)
     else:
         submissions_json = download_entity_submissions_from_sec(cik)
